@@ -12,9 +12,10 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import db, seed, service
+from . import db, errata_service, seed, service
 from .config import API_PREFIX, SERVICE_TITLE, SERVICE_VERSION
-from .schemas import CorrectionIn, ReportIn, VerifyIn
+from .schemas import (CorrectionIn, ErrataConfirmIn, ErrataTrialIn, ReportIn,
+                      VerifyIn)
 
 
 @asynccontextmanager
@@ -47,6 +48,15 @@ async def service_error_handler(request: Request, exc: service.ServiceError) -> 
     )
 
 
+@app.exception_handler(errata_service.ErrataError)
+async def errata_error_handler(request: Request, exc: errata_service.ErrataError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"ok": False, "error": exc.error_code,
+                 "message": exc.message, "details": exc.details},
+    )
+
+
 @app.get("/", tags=["meta"])
 def root() -> dict[str, Any]:
     return {
@@ -62,6 +72,10 @@ def root() -> dict[str, Any]:
             f"POST {API_PREFIX}/corrections",
             f"POST {API_PREFIX}/verify-main-period",
             f"GET  {API_PREFIX}/versions",
+            f"POST {API_PREFIX}/errata/trials",
+            f"POST {API_PREFIX}/errata/confirmations",
+            f"GET  {API_PREFIX}/errata/{{errata_code}}",
+            f"GET  {API_PREFIX}/errata",
         ],
     }
 
@@ -100,3 +114,31 @@ def post_correction(req: CorrectionIn) -> dict[str, Any]:
 @app.post(f"{API_PREFIX}/verify-main-period", tags=["verify"])
 def post_verify(req: VerifyIn) -> dict[str, Any]:
     return service.verify_period(req)
+
+
+# ---------------------------------------------------------------------------
+# 月合计勘误：试算 / 确认 / 查询
+# ---------------------------------------------------------------------------
+
+@app.post(f"{API_PREFIX}/errata/trials", tags=["errata"])
+def post_errata_trial(req: ErrataTrialIn) -> JSONResponse:
+    # 新建草稿 201；同方案复用或试算不可行（一种核对结论）为 200。
+    result = errata_service.trial_errata(req)
+    status = 200 if (result.get("reused") or result.get("feasible") is False) else 201
+    return JSONResponse(status_code=status, content=result)
+
+
+@app.post(f"{API_PREFIX}/errata/confirmations", tags=["errata"])
+def post_errata_confirm(req: ErrataConfirmIn) -> dict[str, Any]:
+    return errata_service.confirm_errata(req)
+
+
+@app.get(f"{API_PREFIX}/errata", tags=["errata"])
+def get_errata_list(station_code: str | None = None, year: int | None = None,
+                    limit: int = 50) -> dict[str, Any]:
+    return errata_service.list_errata(station_code, year, limit)
+
+
+@app.get(f"{API_PREFIX}/errata/{{errata_code}}", tags=["errata"])
+def get_errata_detail(errata_code: str) -> dict[str, Any]:
+    return errata_service.get_errata(errata_code)

@@ -14,4 +14,4 @@ def get_db_path() -> str:
 
 API_PREFIX = "/api/v1"
 SERVICE_TITLE = "泥沙公报主输沙期核对服务"
-SERVICE_VERSION = "1.0.0"
+SERVICE_VERSION = "1.1.0"

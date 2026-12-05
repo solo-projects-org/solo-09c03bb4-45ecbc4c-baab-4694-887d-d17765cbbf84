@@ -143,6 +143,85 @@ def main() -> int:
         r = client.get(f"{API}/versions", params={"limit": 10})
         check("版本审计可查", r.status_code == 200 and len(r.json()["versions"]) >= 1)
 
+        # 7. 月合计勘误：试算 → 幂等重送 → 确认 → 重复确认 → 凭号查询 → 换版 409
+        # 用上面已建的 SMOKE 站：取一套见证日量按月加总，再把 2 月抬到必然越界。
+        vr = post(client, "/verify-main-period", {
+            "station_code": "SMOKE", "year": 2025,
+            "start_date": "2025-01-18", "end_date": "2025-12-13"})
+        if vr.status_code == 200 and vr.json().get("feasible"):
+            monthly = [0] * 12
+            for d in vr.json()["solution"]["daily"]:
+                monthly[int(d["date"][5:7]) - 1] += d["value"]
+            published = list(monthly)
+            published[1] = 200000  # 2 月设为远超可达上限，强制该月勘误
+            tr = post(client, "/errata/trials", {
+                "station_code": "SMOKE", "year": 2025,
+                "published_monthly_totals": published})
+            check("勘误试算 201/200", tr.status_code in (200, 201), tr.text)
+            trial = tr.json()
+            check("试算可行且落草稿", trial.get("feasible") is True
+                  and trial.get("status") == "draft", str(trial.get("reason_code")))
+            ecode = trial.get("errata_code", "")
+            check("返回勘误号与依据版号", bool(ecode) and trial.get("ledger_version"))
+            check("至少改动 2 月", 2 in trial.get("changed_months", []),
+                  str(trial.get("changed_months")))
+            # 独立复算见证日量
+            book = client.get(f"{API}/ledger/SMOKE/2025").json()["book"]
+            iv = {d["date"]: (d["value_min"], d["value_max"]) for d in book["daily"]}
+            msums = [0] * 12
+            ok_iv = True
+            for row in trial.get("daily_witness", []):
+                lo, hi = iv[row["date"]]
+                ok_iv &= lo <= row["value"] <= hi
+                msums[int(row["date"][5:7]) - 1] += row["value"]
+            check("勘误见证日量在区间内且月加总=新月表",
+                  ok_iv and msums == trial["new_monthly_totals"])
+            check("年总量落在核定区间",
+                  book["annual_total"]["min"] <= sum(msums) <= book["annual_total"]["max"])
+            check("复算标志通过", trial.get("recompute", {}).get("ok") is True)
+
+            # 幂等重送
+            tr2 = post(client, "/errata/trials", {
+                "station_code": "SMOKE", "year": 2025,
+                "published_monthly_totals": published})
+            check("同方案重送返回原勘误号",
+                  tr2.status_code == 200 and tr2.json().get("reused") is True
+                  and tr2.json().get("errata_code") == ecode)
+
+            # 确认
+            cr = post(client, "/errata/confirmations", {"errata_code": ecode})
+            check("勘误确认 200", cr.status_code == 200
+                  and cr.json().get("status") == "confirmed", cr.text)
+            # 重复确认幂等
+            cr2 = post(client, "/errata/confirmations", {"errata_code": ecode})
+            check("重复确认返回原勘误号",
+                  cr2.status_code == 200 and cr2.json().get("already_confirmed") is True
+                  and cr2.json().get("errata_code") == ecode)
+            # 凭号查询
+            gr = client.get(f"{API}/errata/{ecode}")
+            check("凭勘误号查询原数/新数/版号",
+                  gr.status_code == 200
+                  and gr.json()["published_monthly_totals"] == published
+                  and gr.json()["ledger_version"] == trial["ledger_version"])
+
+            # 换版后旧草稿确认被拒：再造一张草稿，然后更正 SMOKE 账面。
+            published2 = list(published); published2[0] += 300
+            draft = post(client, "/errata/trials", {
+                "station_code": "SMOKE", "year": 2025,
+                "published_monthly_totals": published2}).json()
+            dcode = draft["errata_code"]
+            post(client, "/corrections", {
+                "station_code": "SMOKE", "year": 2025, "note": "冒烟换版",
+                "daily": [{"date": "2025-06-01", "min": 100, "max": 101}]})
+            stale = post(client, "/errata/confirmations", {"errata_code": dcode})
+            check("换版后确认旧草稿返回 409",
+                  stale.status_code == 409
+                  and stale.json().get("error") == "ledger_version_conflict",
+                  stale.text)
+            # 草稿仍可查询
+            check("被拒草稿仍保留为 draft",
+                  client.get(f"{API}/errata/{dcode}").json()["status"] == "draft")
+
     print(f"\n共 {checks} 项检查，失败 {len(failures)} 项。")
     if failures:
         print("失败项：" + ", ".join(failures))

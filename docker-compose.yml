@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: sediment-main-period-api:1.0.0
+    image: sediment-main-period-api:1.1.0
     container_name: sediment-main-period-api
     ports:
       - "8000:8000"

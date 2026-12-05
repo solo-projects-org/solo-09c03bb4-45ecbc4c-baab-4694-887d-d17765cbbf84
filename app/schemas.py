@@ -92,3 +92,28 @@ class VerifyIn(BaseModel):
     year: StrictInt = Field(ge=1900, le=2100)
     start_date: date
     end_date: date
+
+
+class ErrataTrialIn(BaseModel):
+    """月合计勘误试算：测站 + 自然年 + 已刊的 12 个整吨月合计（1~12 月顺序）。"""
+
+    station_code: str = Field(min_length=1, max_length=32,
+                              pattern=r"^[A-Za-z0-9_\-]+$")
+    year: StrictInt = Field(ge=1900, le=2100)
+    published_monthly_totals: list[StrictInt] = Field(min_length=12, max_length=12)
+
+    @model_validator(mode="after")
+    def _check_monthly_totals(self) -> "ErrataTrialIn":
+        vals = self.published_monthly_totals
+        if any(isinstance(v, bool) for v in vals):
+            raise ValueError("月合计必须是整数，不能是布尔值")
+        if any(v < 0 for v in vals):
+            raise ValueError("已刊月合计不能为负整吨")
+        return self
+
+
+class ErrataConfirmIn(BaseModel):
+    """勘误确认：凭试算返回的勘误号确认；确认时再校验所据账面是否仍为现行版。"""
+
+    errata_code: str = Field(min_length=4, max_length=40,
+                             pattern=r"^[A-Za-z0-9_\-]+$")

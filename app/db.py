@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -78,6 +79,40 @@ CREATE TABLE IF NOT EXISTS batch_submissions (
     request_json TEXT NOT NULL,
     created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
+
+-- 月合计勘误单：试算落 draft，确认后转 confirmed；勘误不改动账面本身，
+-- 仅固化“所据版号 + 原数/新数/见证日量”，供重启后凭勘误号复算与按版确认。
+CREATE TABLE IF NOT EXISTS errata (
+    errata_code      TEXT PRIMARY KEY,
+    station_code     TEXT NOT NULL,
+    year             INTEGER NOT NULL CHECK (year BETWEEN 1900 AND 2100),
+    status           TEXT NOT NULL CHECK (status IN ('draft','confirmed')),
+    ledger_version   INTEGER NOT NULL,
+    current_version_at_trial   INTEGER NOT NULL,
+    current_version_at_confirm INTEGER,
+    scheme_hash      TEXT NOT NULL,
+    published_months TEXT NOT NULL,
+    new_months       TEXT NOT NULL,
+    month_deltas     TEXT NOT NULL,
+    changed_months   TEXT NOT NULL,
+    daily_values     TEXT NOT NULL,
+    annual_total     INTEGER NOT NULL,
+    annual_min       INTEGER NOT NULL,
+    annual_max       INTEGER NOT NULL,
+    changed_count    INTEGER NOT NULL,
+    total_abs_delta  INTEGER NOT NULL,
+    request_json     TEXT NOT NULL,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    confirmed_at     TEXT
+);
+
+-- 同站同年 + 同所据版号 + 同已刊月表（规范化哈希）视为同一方案，
+-- 重送（无论草稿还是已确认）必须返回原勘误号。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_errata_scheme
+    ON errata(station_code, year, ledger_version, scheme_hash);
+
+CREATE INDEX IF NOT EXISTS idx_errata_station_year
+    ON errata(station_code, year);
 """
 
 
@@ -269,3 +304,98 @@ def upsert_daily(conn: sqlite3.Connection, code: str, year: int, date_str: str,
         "ledger_version=excluded.ledger_version,"
         "updated_at=datetime('now','localtime')",
         (code, year, date_str, day_index, 1 if is_missing else 0, lo, hi, version))
+
+
+# ---------------------------------------------------------------------------
+# 月合计勘误单
+# ---------------------------------------------------------------------------
+
+def insert_errata(conn: sqlite3.Connection, *, errata_code: str, station_code: str,
+                  year: int, ledger_version: int, current_version_at_trial: int,
+                  scheme_hash: str, payload: dict[str, Any],
+                  request_json: str) -> None:
+    """插入一张 draft 勘误单；同一方案唯一索引冲突时抛 sqlite3.IntegrityError。"""
+    conn.execute(
+        "INSERT INTO errata(errata_code,station_code,year,status,ledger_version,"
+        "current_version_at_trial,scheme_hash,published_months,new_months,"
+        "month_deltas,changed_months,daily_values,annual_total,annual_min,"
+        "annual_max,changed_count,total_abs_delta,request_json) "
+        "VALUES(?,?,?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (errata_code, station_code, year, ledger_version, current_version_at_trial,
+         scheme_hash,
+         json.dumps(payload["published_months"], ensure_ascii=False),
+         json.dumps(payload["new_months"], ensure_ascii=False),
+         json.dumps(payload["month_deltas"], ensure_ascii=False),
+         json.dumps(payload["changed_months"], ensure_ascii=False),
+         json.dumps(payload["daily_values"], ensure_ascii=False),
+         int(payload["annual_total"]), int(payload["annual_min"]),
+         int(payload["annual_max"]), int(payload["changed_count"]),
+         int(payload["total_abs_delta"]), request_json))
+
+
+def find_errata_by_scheme(conn: sqlite3.Connection, station_code: str, year: int,
+                          ledger_version: int, scheme_hash: str
+                          ) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM errata WHERE station_code=? AND year=? "
+        "AND ledger_version=? AND scheme_hash=?",
+        (station_code, year, ledger_version, scheme_hash)).fetchone()
+    return _errata_row_to_dict(row) if row is not None else None
+
+
+def fetch_errata(conn: sqlite3.Connection, errata_code: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM errata WHERE errata_code=?",
+                       (errata_code,)).fetchone()
+    return _errata_row_to_dict(row) if row is not None else None
+
+
+def list_errata(conn: sqlite3.Connection, station_code: str | None = None,
+                year: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM errata WHERE 1=1"
+    args: list[Any] = []
+    if station_code:
+        sql += " AND station_code=?"
+        args.append(station_code)
+    if year is not None:
+        sql += " AND year=?"
+        args.append(year)
+    sql += " ORDER BY rowid DESC LIMIT ?"
+    args.append(limit)
+    return [_errata_row_to_dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
+def mark_errata_confirmed(conn: sqlite3.Connection, errata_code: str,
+                          current_version_at_confirm: int) -> None:
+    cur = conn.execute(
+        "UPDATE errata SET status='confirmed', current_version_at_confirm=?, "
+        "confirmed_at=datetime('now','localtime') WHERE errata_code=?",
+        (current_version_at_confirm, errata_code))
+    if cur.rowcount != 1:
+        raise RuntimeError(f"勘误单 {errata_code} 确认更新行数异常：{cur.rowcount}")
+
+
+def _errata_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "errata_code": row["errata_code"],
+        "station_code": row["station_code"],
+        "year": int(row["year"]),
+        "status": row["status"],
+        "ledger_version": int(row["ledger_version"]),
+        "current_version_at_trial": int(row["current_version_at_trial"]),
+        "current_version_at_confirm": (int(row["current_version_at_confirm"])
+                                       if row["current_version_at_confirm"] is not None else None),
+        "scheme_hash": row["scheme_hash"],
+        "published_months": json.loads(row["published_months"]),
+        "new_months": json.loads(row["new_months"]),
+        "month_deltas": json.loads(row["month_deltas"]),
+        "changed_months": json.loads(row["changed_months"]),
+        "daily_values": json.loads(row["daily_values"]),
+        "annual_total": int(row["annual_total"]),
+        "annual_min": int(row["annual_min"]),
+        "annual_max": int(row["annual_max"]),
+        "changed_count": int(row["changed_count"]),
+        "total_abs_delta": int(row["total_abs_delta"]),
+        "request_json": row["request_json"],
+        "created_at": row["created_at"],
+        "confirmed_at": row["confirmed_at"],
+    }

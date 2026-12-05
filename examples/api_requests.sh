@@ -129,7 +129,106 @@ else:
 echo "    均匀日量的理论跨越日为 2025-01-19（5%）与 2025-12-13（95%）："
 curl -sS -X POST "${API}/verify-main-period" -H 'Content-Type: application/json' \
   -d '{"station_code":"SXDEMO","year":2025,"start_date":"2025-01-19","end_date":"2025-12-13"}' \
-  | "${PY}" -c 'import sys,json; b=json.load(sys.stdin); print("    feasible:",b["feasible"],"| S =",b.get("solution",{}).get("annual_total"))'
+  | "${PY}" -c 'import sys,json; b=json.load(sys.stdin); print("    feasible:",b.get("feasible"),"| S =",b.get("solution",{}).get("annual_total"))'
+
+echo; echo "### 9. 月合计勘误【试算】：先用核对接口的见证日量按月加总，造一份可实现的已刊 12 月合计"
+# 取 SX01/2025 一套见证日量，按月汇总成 12 个整吨月合计作为“已刊数”。
+curl -sS -X POST "${API}/verify-main-period" -H 'Content-Type: application/json' \
+  -d '{"station_code":"SX01","year":2025,"start_date":"2025-06-05","end_date":"2025-09-20"}' \
+  > /tmp/verify_for_errata.json
+"${PY}" - <<'PY' > /tmp/errata_trial_req.json
+import json
+b = json.load(open("/tmp/verify_for_errata.json"))
+monthly = [0] * 12
+for d in b["solution"]["daily"]:
+    monthly[int(d["date"][5:7]) - 1] += d["value"]
+# 故意把 2 月已刊值抬高到超过该月可达上限，制造一个必须勘误的月份
+# （2 月可达上限约 17.16 万吨，取 20 万吨必然越界，求解器须改回区间内）。
+monthly[1] = 200000
+print(json.dumps({"station_code": "SX01", "year": 2025,
+                  "published_monthly_totals": monthly}, ensure_ascii=False))
+PY
+echo "    试算请求（已刊 12 月合计，2 月设为 20 万吨、超出其可达上限）："
+"${PY}" -c 'import json;print("   ", json.load(open("/tmp/errata_trial_req.json"))["published_monthly_totals"])'
+curl -sS -o /tmp/errata_trial_resp.json -w '    POST /errata/trials HTTP status = %{http_code}\n' \
+  -X POST "${API}/errata/trials" -H 'Content-Type: application/json' \
+  --data @/tmp/errata_trial_req.json
+"${PY}" - <<'PY'
+import json
+b = json.load(open("/tmp/errata_trial_resp.json"))
+print("    feasible:", b.get("feasible"), "| reused:", b.get("reused"))
+print("    勘误号:", b.get("errata_code"), "| 状态:", b.get("status"))
+print("    所据账面版号:", b.get("ledger_version"),
+      "| 现行版号:", b.get("current_ledger_version"),
+      "| 仍现行:", b.get("ledger_still_current"))
+print("    目标:", b.get("objective"))
+print("    改动月份(1基):", b.get("changed_months"),
+      "| 改动月数:", b.get("changed_count"),
+      "| |Δ|合计(吨):", b.get("total_abs_delta"))
+for m in b.get("months", []):
+    if m["changed"]:
+        print(f"      {m['month']}月: 已刊 {m['published_total']} -> 新 {m['new_total']} "
+              f"(Δ={m['delta']}, 可达 {m['reachable_interval']})")
+print("    全年合计:", b.get("annual_total"), "| 年区间:", b.get("annual_interval"))
+print("    复算通过:", b.get("recompute", {}).get("ok"))
+PY
+
+echo; echo "### 10. 同一方案重送试算（幂等：返回原勘误号，HTTP 200）"
+curl -sS -o /tmp/errata_trial_resp2.json -w '    HTTP status = %{http_code}\n' \
+  -X POST "${API}/errata/trials" -H 'Content-Type: application/json' \
+  --data @/tmp/errata_trial_req.json
+"${PY}" -c 'import json;b=json.load(open("/tmp/errata_trial_resp2.json"));print("    reused:",b.get("reused"),"| 同一勘误号:",b.get("errata_code"))'
+
+echo; echo "### 11. 月合计勘误【确认】：所据账面仍是现行版才出勘误单"
+ERRATA_CODE="$("${PY}" -c 'import json;print(json.load(open("/tmp/errata_trial_resp.json"))["errata_code"])')"
+echo "    确认勘误号: ${ERRATA_CODE}"
+curl -sS -o /tmp/errata_confirm_resp.json -w '    POST /errata/confirmations HTTP status = %{http_code}\n' \
+  -X POST "${API}/errata/confirmations" -H 'Content-Type: application/json' \
+  -d "{\"errata_code\":\"${ERRATA_CODE}\"}"
+"${PY}" -c 'import json;b=json.load(open("/tmp/errata_confirm_resp.json"));print("    状态:",b.get("status"),"| 确认时间:",b.get("confirmed_at"),"| 仍现行:",b.get("ledger_still_current"))'
+
+echo; echo "### 12. 重复确认同一勘误号（幂等：返回原勘误号）"
+curl -sS -X POST "${API}/errata/confirmations" -H 'Content-Type: application/json' \
+  -d "{\"errata_code\":\"${ERRATA_CODE}\"}" \
+  | "${PY}" -c 'import sys,json;b=json.load(sys.stdin);print("    already_confirmed:",b.get("already_confirmed"),"| 勘误号:",b.get("errata_code"))'
+
+echo; echo "### 13. 凭勘误号查询：当时的原数、新数与依据版号"
+curl -sS "${API}/errata/${ERRATA_CODE}" > /tmp/errata_detail.json
+"${PY}" - <<'PY'
+import json
+b = json.load(open("/tmp/errata_detail.json"))
+print("    勘误号:", b["errata_code"], "| 状态:", b["status"])
+print("    依据版号:", b["ledger_version"], "| 现行版号:", b["current_ledger_version"])
+print("    原数月表:", b["published_monthly_totals"])
+print("    新月表  :", b["new_monthly_totals"])
+print("    月差    :", b["month_deltas"])
+print("    见证日量条数:", len(b["daily_witness"]), "（逐日 value 与账面区间）")
+PY
+
+echo; echo "### 14. 换版后确认旧草稿会被拒（409，提示按新版重算）"
+# 先造一张草稿（用一份新的已刊月表），再用同批更正让 SX01/2025 换版。
+"${PY}" - <<'PY' > /tmp/errata_draft_req.json
+import json
+monthly = json.load(open("/tmp/errata_trial_req.json"))["published_monthly_totals"]
+monthly = list(monthly); monthly[0] += 1200  # 改变方案，得到一张新草稿
+print(json.dumps({"station_code": "SX01", "year": 2025,
+                  "published_monthly_totals": monthly}, ensure_ascii=False))
+PY
+DRAFT_CODE="$(curl -sS -X POST "${API}/errata/trials" -H 'Content-Type: application/json' \
+  --data @/tmp/errata_draft_req.json | "${PY}" -c 'import sys,json;print(json.load(sys.stdin)["errata_code"])')"
+echo "    新草稿勘误号: ${DRAFT_CODE}（所据换版前的账面）"
+curl -sS -o /dev/null -X POST "${API}/corrections" -H 'Content-Type: application/json' \
+  -d '{"station_code":"SX01","year":2025,"note":"勘误示例：触发账面换版",
+       "daily":[{"date":"2025-04-01","min":0,"max":30000,"is_missing":true}]}'
+echo "    已提交同批更正，账面换版；现在确认旧草稿："
+curl -sS -o /tmp/errata_stale_resp.json -w '    HTTP status = %{http_code}\n' \
+  -X POST "${API}/errata/confirmations" -H 'Content-Type: application/json' \
+  -d "{\"errata_code\":\"${DRAFT_CODE}\"}"
+"${PY}" -c 'import json;b=json.load(open("/tmp/errata_stale_resp.json"));print("    error:",b.get("error"));print("   ",b.get("message"));print("    details:",b.get("details"))'
+
+echo; echo "### 15. 勘误单列表"
+curl -sS "${API}/errata?station_code=SX01&year=2025&limit=10" \
+  | "${PY}" -c 'import sys,json;b=json.load(sys.stdin);print("    共",b["count"],"张:");[print("     ",e["errata_code"],e["status"],"改",e["changed_count"],"月") for e in b["errata"]]'
 
 echo; echo "=============================================================="
 echo " 试跑序列结束。完整交互文档见 http://127.0.0.1:8000/docs"
