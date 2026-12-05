@@ -1,0 +1,14 @@
+.git
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+data/
+tests/
+examples/
+README.md
+DELIVERY.md
+.gitignore
+docker-compose.yml
